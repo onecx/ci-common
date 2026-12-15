@@ -1,0 +1,179 @@
+name: project board sync
+
+# Keeps the OneCX Agent Workflow project board (Projects v2) in step with
+# GitHub events. The agent pipeline (onecx/onecx-ai-workflows) moves Issues
+# through its agentic stages; this workflow covers everything around it:
+#
+# - issues (opened, reopened, labeled, unlabeled, closed): adds the Issue,
+#   derives "Ready" / "In refinement" from the ready label, sets "Done" on close;
+# - workflow_dispatch: backfills every open Issue of the calling repository;
+# - pull_request_target (opened, reopened, edited, ready_for_review,
+#   converted_to_draft, closed): recomputes the Issues the pull request links.
+#
+# The board is the source of truth: no other state is kept. Never checks out
+# code, so pull_request_target is safe. Requires the org secret CI_PAT with the
+# organization permission Projects: Read & Write (classic PAT: `project`).
+
+on:
+  workflow_call:
+    inputs:
+      project-owner:
+        description: Organization that owns the project
+        type: string
+        default: onecx
+      project-number:
+        description: Number of the organization project
+        type: number
+        default: 12
+      ready-label:
+        description: Label that marks an Issue ready for an agent
+        type: string
+        default: ready-for-agent
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync project board
+        uses: actions/github-script@v7
+        env:
+          PROJECT_OWNER: ${{ inputs.project-owner }}
+          PROJECT_NUMBER: ${{ inputs.project-number }}
+          READY_LABEL: ${{ inputs.ready-label }}
+        with:
+          github-token: ${{ secrets.CI_PAT }}
+          script: |
+            const STATUS = {
+              refinement: "In refinement",
+              ready: "Ready",
+              review: "Needs human review",
+              action: "Needs human action",
+              done: "Done",
+            };
+            const LABEL_STATES = [STATUS.refinement, STATUS.ready];
+            const HUMAN_STATES = [STATUS.review, STATUS.action];
+            const readyLabel = process.env.READY_LABEL;
+
+            const project = await loadProject();
+
+            async function loadProject() {
+              const { organization } = await github.graphql(
+                `query($owner: String!, $number: Int!) { organization(login: $owner) { projectV2(number: $number) { id
+                  field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } } } } }`,
+                { owner: process.env.PROJECT_OWNER, number: Number(process.env.PROJECT_NUMBER) },
+              );
+              const board = organization?.projectV2;
+              if (!board?.field?.options) throw new Error("Project or its Status field is not visible to CI_PAT");
+              return { id: board.id, fieldId: board.field.id, options: new Map(board.field.options.map((o) => [o.name, o.id])) };
+            }
+
+            async function loadIssue(owner, repo, number) {
+              const { repository } = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) {
+                  id state labels(first: 50) { nodes { name } }
+                  closedByPullRequestsReferences(first: 50, includeClosedPrs: false) { nodes { isDraft state } }
+                  projectItems(first: 50, includeArchived: true) { nodes { id project { id }
+                    fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`,
+                { owner, repo, number },
+              );
+              const issue = repository?.issue;
+              if (!issue) return undefined;
+              const item = issue.projectItems.nodes.find((node) => node.project.id === project.id);
+              return {
+                ref: `${owner}/${repo}#${number}`,
+                nodeId: issue.id,
+                open: issue.state === "OPEN",
+                ready: issue.labels.nodes.some((label) => label.name === readyLabel),
+                pullRequests: issue.closedByPullRequestsReferences.nodes.filter((pr) => pr.state === "OPEN"),
+                onBoard: item !== undefined,
+                status: item?.fieldValueByName?.name,
+              };
+            }
+
+            async function setStatus(issue, status) {
+              if (issue.status === status && issue.onBoard) return core.info(`${issue.ref}: already ${status}`);
+              const optionId = project.options.get(status);
+              if (!optionId) return core.warning(`The project's Status field has no option "${status}"`);
+              const { addProjectV2ItemById: { item } } = await github.graphql(
+                `mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id isArchived } } }`,
+                { project: project.id, content: issue.nodeId },
+              );
+              if (item.isArchived) {
+                await github.graphql(`mutation($project: ID!, $item: ID!) { unarchiveProjectV2Item(input: { projectId: $project, itemId: $item }) { item { id } } }`,
+                  { project: project.id, item: item.id });
+              }
+              await github.graphql(
+                `mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: {
+                  projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }`,
+                { project: project.id, item: item.id, field: project.fieldId, option: optionId },
+              );
+              core.info(`${issue.ref}: ${issue.status ?? "(not on the board)"} -> ${status}`);
+            }
+
+            const labelStatus = (issue) => (issue.ready ? STATUS.ready : STATUS.refinement);
+
+            // Open linked pull requests decide; none left means a person must act
+            // when the agent had finished work, else the label decides.
+            function pullRequestStatus(issue) {
+              if (issue.pullRequests.some((pr) => pr.isDraft)) return STATUS.action;
+              if (issue.pullRequests.length > 0) return STATUS.review;
+              return HUMAN_STATES.includes(issue.status) ? STATUS.action : labelStatus(issue);
+            }
+
+            // An agentic stage belongs to a running agent; its own end-of-run step sets the outcome.
+            const agentRunning = (issue) => issue.status !== undefined && ![...LABEL_STATES, ...HUMAN_STATES, STATUS.done].includes(issue.status);
+
+            async function onIssueEvent() {
+              const { action, issue: payload } = context.payload;
+              const issue = await loadIssue(context.repo.owner, context.repo.repo, payload.number);
+              if (!issue) return;
+              if (action === "closed") return setStatus(issue, STATUS.done);
+              if (action === "opened" || action === "reopened") return setStatus(issue, labelStatus(issue));
+              if (context.payload.label?.name !== readyLabel) return;
+              // The label only moves an Issue that has not entered the agent workflow yet.
+              if (!issue.onBoard || LABEL_STATES.includes(issue.status)) return setStatus(issue, labelStatus(issue));
+              core.info(`${issue.ref}: ${issue.status} is past refinement; the label change does not move it`);
+            }
+
+            async function backfill() {
+              const issues = await github.paginate(github.rest.issues.listForRepo, { ...context.repo, state: "open", per_page: 100 });
+              for (const { number, pull_request } of issues) {
+                if (pull_request) continue;
+                const issue = await loadIssue(context.repo.owner, context.repo.repo, number);
+                if (!issue || issue.onBoard) continue;
+                await setStatus(issue, issue.pullRequests.length > 0 ? pullRequestStatus(issue) : labelStatus(issue));
+              }
+            }
+
+            const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+(?:([\w.-]+)\/([\w.-]+))?#(\d+)/gi;
+            const referencesIn = (text) => [...(text ?? "").matchAll(CLOSING)].map((m) => ({
+              owner: m[1] ?? context.repo.owner, repo: m[2] ?? context.repo.repo, number: Number(m[3]),
+            }));
+
+            async function onPullRequestEvent() {
+              const pr = context.payload.pull_request;
+              const { repository } = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
+                  closingIssuesReferences(first: 50) { nodes { number repository { name owner { login } } } } } } }`,
+                { ...context.repo, number: pr.number },
+              );
+              const linked = repository.pullRequest.closingIssuesReferences.nodes
+                .map((node) => ({ owner: node.repository.owner.login, repo: node.repository.name, number: node.number }));
+              // An edit can unlink an Issue: the previous body names it, GitHub no longer does.
+              const previous = context.payload.action === "edited" ? referencesIn(context.payload.changes?.body?.from) : [];
+              const refs = new Map([...linked, ...previous].map((ref) => [`${ref.owner}/${ref.repo}#${ref.number}`.toLowerCase(), ref]));
+              for (const ref of refs.values()) {
+                const issue = await loadIssue(ref.owner, ref.repo, ref.number);
+                if (!issue?.onBoard || !issue.open) continue;
+                if (agentRunning(issue)) { core.info(`${issue.ref}: an agent is running (${issue.status}); left as is`); continue; }
+                await setStatus(issue, pullRequestStatus(issue));
+              }
+            }
+
+            if (context.eventName === "issues") await onIssueEvent();
+            else if (context.eventName === "workflow_dispatch") await backfill();
+            else if (context.eventName === "pull_request_target" || context.eventName === "pull_request") await onPullRequestEvent();
+            else core.info(`Nothing to do for ${context.eventName}`);

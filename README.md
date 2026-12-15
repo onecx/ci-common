@@ -190,6 +190,58 @@ Include to the project release pipeline (actions for `tag`):
     secrets: inherit
 ```
 
+### Project board sync
+
+Source: `project-board-sync.yml`
+
+Keeps the [OneCX Agent Workflow board](https://github.com/orgs/onecx/projects/12) in step with
+GitHub events. The agent pipeline (`onecx/onecx-ai-workflows`) moves Issues through its agentic
+stages itself; this workflow handles everything around them. The board's `Status` is the only state:
+
+| Event | Effect |
+|---|---|
+| Issue opened / reopened | Added (unarchived) as `Ready` with the `ready-for-agent` label, else `In refinement` |
+| `ready-for-agent` added / removed | Moves between `In refinement` and `Ready` only; an Issue past refinement stays |
+| Issue closed | `Done` |
+| `workflow_dispatch` | Backfill: adds every open Issue of the repository not on the board yet (label, or its linked pull requests) |
+| Pull request opened, reopened, edited, ready, draft, closed | Each linked Issue already on the board: an open draft → `Needs human action`, an open ready one → `Needs human review`, none left → `Needs human action` after agent work, else the label. An Issue in an agentic stage (an agent is running) and a closed Issue are left alone |
+
+A pull request links an Issue with a closing keyword (`Closes owner/repo#N`) or the Development
+sidebar. Requires the org secret `CI_PAT` with the organization permission `Projects: Read & Write`
+(classic PAT: `project` scope) and read access to the repository's Issues and pull requests.
+
+Issue trackers (`onecx/internal-tasks`, `onecx/tasks`), file `.github/workflows/project-board.yml`:
+
+```yaml
+name: project board
+on:
+  issues:
+    types: [opened, reopened, labeled, unlabeled, closed]
+  workflow_dispatch:
+jobs:
+  sync:
+    uses: onecx/ci-common/.github/workflows/project-board-sync.yml@v1
+    secrets: inherit
+```
+
+Code repositories that want draft and ready changes on the board (opt-in), file
+`.github/workflows/project-board.yml`:
+
+```yaml
+name: project board
+on:
+  pull_request_target:
+    types: [opened, reopened, edited, ready_for_review, converted_to_draft, closed]
+jobs:
+  sync:
+    uses: onecx/ci-common/.github/workflows/project-board-sync.yml@v1
+    secrets: inherit
+```
+
+Configured once on the project itself (Workflows), since the API cannot: enable **Auto-archive
+items** with the filter `is:issue is:closed updated:<@today-5d`. Keep the built-in **Item added to
+project** and **Item closed** workflows disabled: this workflow sets those Statuses.
+
 ## Samo
 
 Samo tool is use to build `docker`, `helm` or `release` of the application.
