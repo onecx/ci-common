@@ -204,11 +204,14 @@ stages itself; this workflow handles everything around them. The board's `Status
 | `ready-for-agent` added / removed | Moves between `In refinement` and `Ready` only; an Issue past refinement stays |
 | Issue closed | `Done` |
 | `workflow_dispatch` | Backfill: adds every open Issue of the repository not on the board yet (label, or its linked pull requests) |
-| Pull request opened, reopened, edited, ready, draft, closed | Each linked Issue already on the board: an open draft → `Needs human action`, an open ready one → `Needs human review`, none left → `Needs human action` after agent work, else the label. An Issue in an agentic stage (an agent is running) and a closed Issue are left alone |
+| Pull request opened, reopened, edited, ready, draft, closed | Each linked Issue on the board that is still `In refinement` or `Ready` and has an open linked pull request (draft or ready) → `Needs human review`. Agentic stages and the human states are left to the agent pipeline: only a pipeline run sets `Needs human action` (it failed, or hit its iteration limit with review feedback open) and only the next run clears it |
 
 A pull request links an Issue with a closing keyword (`Closes owner/repo#N`) or the Development
 sidebar. Requires the org secret `CI_PAT` with the organization permission `Projects: Read & Write`
 (classic PAT: `project` scope) and read access to the repository's Issues and pull requests.
+
+Inputs: `project-owner` (default `onecx`), `project-number` (default `12`), `ready-label` (default
+`ready-for-agent`), `runs-on` (default `ubuntu-latest`; e.g. `self-hosted`).
 
 Issue trackers (`onecx/internal-tasks`, `onecx/tasks`), file `.github/workflows/project-board.yml`:
 
